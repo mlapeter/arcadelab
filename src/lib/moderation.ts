@@ -290,6 +290,16 @@ function buildContextBlock(
 
 // --- The model call ----------------------------------------------------------
 
+/**
+ * Cut at n UTF-16 units without splitting an emoji: a lone surrogate at the
+ * cut serializes to an escape the API rejects as invalid JSON (HTTP 400), so
+ * every game with an emoji straddling char 12,000 failed moderation forever.
+ */
+function clip(text: string, n: number): string {
+  const code = text.charCodeAt(n - 1);
+  return text.slice(0, code >= 0xd800 && code <= 0xdbff ? n - 1 : n);
+}
+
 /** One Messages API call. Returns null on any failure (fail open). */
 async function callModel(
   model: string,
@@ -302,7 +312,7 @@ async function callModel(
 
   const html =
     input.html.length > MAX_HTML_CHARS
-      ? input.html.slice(0, MAX_HTML_CHARS) + "\n…(truncated)"
+      ? clip(input.html, MAX_HTML_CHARS) + "\n…(truncated)"
       : input.html;
 
   // When the creator left description/emoji blank, the same call generates

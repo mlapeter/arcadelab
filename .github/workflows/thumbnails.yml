@@ -17,6 +17,11 @@ concurrency:
   group: game-thumbnails
   cancel-in-progress: false
 
+# actions: write lets the last step re-enable this workflow (see below).
+permissions:
+  contents: read
+  actions: write
+
 jobs:
   capture:
     runs-on: ubuntu-latest
@@ -47,4 +52,14 @@ jobs:
           } > .env.local
 
       - name: Capture missing thumbnails
-        run: npm run thumbnails
+        run: npm run thumbnails -- --limit=180
+
+      # GitHub switches scheduled workflows off after 60 days with no repo
+      # activity (it did on 2026-09-02, leaving 1,000+ games without
+      # thumbnails). Re-enabling through the API resets that clock, so a
+      # running schedule keeps itself alive without dummy commits.
+      - name: Keep this schedule alive
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/thumbnails.yml/enable"

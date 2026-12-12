@@ -4,6 +4,7 @@ import {
   storeScamFingerprint,
   flagSharedIpCreators,
   contentFingerprint,
+  moderatePending,
 } from "@/lib/moderation";
 import {
   recordCorrection,
@@ -35,7 +36,14 @@ import {
  *                    and reversals share status 'reversed' (both mean "the admin
  *                    said no") so they render dimmed in the feed the same way.
  *   resolve_appeal   {appealId} — appeals.status = 'resolved'
+ *
+ * Maintenance:
+ *   moderate_pending {limit?, dryRun?, hideOnly?} — run the AI check on active
+ *                    games that never got a verdict (same pass as the daily
+ *                    cron). dryRun writes nothing; hideOnly caps bans at a hide.
  */
+export const maxDuration = 60; // moderate_pending makes a few model calls
+
 export async function POST(request: NextRequest) {
   const secret = process.env.ADMIN_SECRET;
   if (!secret) {
@@ -54,6 +62,9 @@ export async function POST(request: NextRequest) {
     toCreatorId?: string;
     decisionId?: string;
     appealId?: string;
+    limit?: number;
+    dryRun?: boolean;
+    hideOnly?: boolean;
   };
   try {
     body = await request.json();
@@ -295,6 +306,14 @@ export async function POST(request: NextRequest) {
           return unavailable("Nothing to consolidate yet (or memory table pending)");
         }
         return NextResponse.json({ success: true, lessons });
+      }
+      case "moderate_pending": {
+        const results = await moderatePending({
+          limit: typeof body.limit === "number" ? body.limit : 8,
+          dryRun: body.dryRun === true,
+          hideOnly: body.hideOnly === true,
+        });
+        return NextResponse.json({ success: true, results });
       }
       default:
         return badRequest("Unknown action");

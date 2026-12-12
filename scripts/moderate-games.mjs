@@ -84,8 +84,10 @@ function qualityScore(quality, playCount, likeCount) {
 
 /** Calls Haiku to classify one game. Returns the parsed result or null. */
 async function moderate(title, description, html) {
+  // Don't split an emoji: a lone surrogate makes the request invalid JSON.
+  const cut = /[\uD800-\uDBFF]/.test(html[MAX_HTML_CHARS - 1] || "") ? MAX_HTML_CHARS - 1 : MAX_HTML_CHARS;
   const clipped =
-    html.length > MAX_HTML_CHARS ? html.slice(0, MAX_HTML_CHARS) + "\n…(truncated)" : html;
+    html.length > MAX_HTML_CHARS ? html.slice(0, cut) + "\n…(truncated)" : html;
   const userMessage = [
     `Title: ${title}`,
     `Description: ${description || "(none)"}`,

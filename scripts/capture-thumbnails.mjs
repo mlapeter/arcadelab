@@ -45,18 +45,33 @@ process.on("unhandledRejection", (e) => {
 const args = process.argv.slice(2);
 const recaptureAll = args.includes("--all");
 const explicitSlugs = args.filter((a) => !a.startsWith("--"));
+// Cap per run so a big backlog finishes inside the workflow's 30-minute
+// timeout (~8s a game); the 6-hourly schedule works through the rest.
+const limitArg = args.find((a) => a.startsWith("--limit="));
+const LIMIT = limitArg ? Number(limitArg.split("=")[1]) : Infinity;
 
-/** Returns the slugs to capture this run. */
+/** Returns the slugs to capture this run, newest games first. */
 async function gamesToCapture() {
-  let query = supabase
-    .from("games")
-    .select("slug, thumbnail_url, preview_url")
-    .eq("status", "active");
-  if (explicitSlugs.length) query = query.in("slug", explicitSlugs);
-  const { data, error } = await query;
-  if (error) throw error;
-  if (recaptureAll || explicitSlugs.length) return data.map((g) => g.slug);
-  return data.filter((g) => !g.thumbnail_url || !g.preview_url).map((g) => g.slug);
+  // Page through: a single select stops at Supabase's 1,000-row default.
+  const data = [];
+  for (let from = 0; ; from += 1000) {
+    let query = supabase
+      .from("games")
+      .select("slug, thumbnail_url, preview_url")
+      .eq("status", "active")
+      .order("created_at", { ascending: false })
+      .range(from, from + 999);
+    if (explicitSlugs.length) query = query.in("slug", explicitSlugs);
+    const { data: page, error } = await query;
+    if (error) throw error;
+    data.push(...page);
+    if (page.length < 1000) break;
+  }
+  const slugs =
+    recaptureAll || explicitSlugs.length
+      ? data.map((g) => g.slug)
+      : data.filter((g) => !g.thumbnail_url || !g.preview_url).map((g) => g.slug);
+  return slugs.slice(0, LIMIT);
 }
 
 /** Loads a game in headless chromium; returns { still, video } buffers. */

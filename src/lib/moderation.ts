@@ -337,30 +337,65 @@ async function callModel(
       },
       body: JSON.stringify({
         model,
-        max_tokens: 300,
+        // Room for the JSON plus the prose the model tends to add after it.
+        max_tokens: 500,
         system: SYSTEM_PROMPT,
         messages: [{ role: "user", content: userMessage }],
       }),
     });
 
-    if (!res.ok) return null;
+    if (!res.ok) {
+      // Never silent: a status here (401/403 key, 400 billing, 429, 529) is
+      // the difference between "the API was down" and "we can't tell".
+      const body = await res.text().catch(() => "");
+      console.error(`[moderation] ${model} HTTP ${res.status}: ${body.slice(0, 300)}`);
+      return null;
+    }
 
     const data = await res.json();
     const text: string = data?.content?.[0]?.text || "";
-    return parseResult(text);
-  } catch {
+    const result = parseResult(text);
+    if (!result) {
+      console.error(
+        `[moderation] ${model} unparseable reply (stop_reason ${data?.stop_reason}): ${text.slice(0, 300)}`
+      );
+    }
+    return result;
+  } catch (e) {
+    console.error(`[moderation] ${model} call failed: ${(e as Error)?.message || e}`);
     return null;
   }
 }
 
+/**
+ * The first complete {...} in the text. The model often adds prose (and code
+ * it quotes) after its JSON, so first-brace-to-last-brace is not enough: a
+ * stray "}" in that prose made the parse fail and the game go unmoderated.
+ */
+export function firstJsonObject(text: string): string | null {
+  const start = text.indexOf("{");
+  if (start === -1) return null;
+  let depth = 0;
+  let inString = false;
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (ch === "\\") i++;
+      else if (ch === '"') inString = false;
+    } else if (ch === '"') inString = true;
+    else if (ch === "{") depth++;
+    else if (ch === "}" && --depth === 0) return text.slice(start, i + 1);
+  }
+  return null;
+}
+
 /** Leniently extract the JSON object from the model's reply. */
 function parseResult(text: string): ModerationResult | null {
-  const start = text.indexOf("{");
-  const end = text.lastIndexOf("}");
-  if (start === -1 || end === -1 || end <= start) return null;
+  const json = firstJsonObject(text);
+  if (!json) return null;
 
   try {
-    const raw = JSON.parse(text.slice(start, end + 1));
+    const raw = JSON.parse(json);
     const verdict = ["safe", "scam", "adult", "spam"].includes(raw.verdict)
       ? raw.verdict
       : "safe";
@@ -439,18 +474,28 @@ export async function classifyGame(
  */
 export async function moderateAndApply(
   gameId: string,
-  input: ModerateInput
-): Promise<void> {
+  input: ModerateInput,
+  opts: ApplyOptions = {}
+): Promise<"none" | "hide" | "remove" | null> {
   const classified = await classifyGame(input, { excludeGameId: gameId });
-  if (!classified) return;
-  await applyVerdict(
+  // Failed: moderation stays null, which is the marker moderatePending()
+  // (daily cron) uses to try again.
+  if (!classified) return null;
+  return applyVerdict(
     gameId,
     input,
     classified.result,
     classified.ctx,
     classified.facts,
-    classified.contextBlock
+    classified.contextBlock,
+    opts
   );
+}
+
+interface ApplyOptions {
+  /** Cap the action at a shadow-hide: a would-be ban is hidden and noted. Used
+   *  for backfills of old games, where a ban should be a human's call. */
+  hideOnly?: boolean;
 }
 
 async function applyVerdict(
@@ -459,8 +504,9 @@ async function applyVerdict(
   result: ModerationResult,
   ctx: CreatorContext,
   facts: ContentFacts,
-  contextBlock: string
-) {
+  contextBlock: string,
+  opts: ApplyOptions = {}
+): Promise<"none" | "hide" | "remove"> {
   const moderation: Record<string, unknown> = {
     ...result,
     model: MODEL,
@@ -499,6 +545,10 @@ async function applyVerdict(
         second && second.verdict === "scam" && second.confidence >= HIGH_CONFIDENCE
           ? "remove"
           : "hide";
+      if (action === "remove" && opts.hideOnly) {
+        action = "hide";
+        moderation.ban_candidate = true;
+      }
     } else {
       action = "hide";
     }
@@ -533,10 +583,10 @@ async function applyVerdict(
     result.confidence >= HIGH_CONFIDENCE
   ) {
     await dismissReports(gameId, input.reportReason, result.note);
-    return;
+    return action;
   }
 
-  if (action === "none") return;
+  if (action === "none") return action;
 
   const evidence: Record<string, unknown> = {
     verdict: result.verdict,
@@ -544,13 +594,14 @@ async function applyVerdict(
     note: result.note,
     ...(override ? { overridden: override } : {}),
     ...(secondOpinion ? { second_opinion: secondOpinion } : {}),
+    ...(moderation.ban_candidate ? { ban_candidate: true } : {}),
   };
 
   if (action === "remove") {
     await removeAndBan(gameId, input.creatorId);
     await logDecision("remove", { gameId, creatorId: input.creatorId, data: evidence });
     await logDecision("ban", { gameId, creatorId: input.creatorId, data: evidence });
-    return;
+    return action;
   }
 
   // Shadow-hide: still playable by direct link, gone from discovery, one click
@@ -565,6 +616,62 @@ async function applyVerdict(
   if (hidden?.length) {
     await logDecision("hide", { gameId, creatorId: input.creatorId, data: evidence });
   }
+  return action;
+}
+
+/**
+ * Retry pass for games whose moderation never landed (API outage, bad reply,
+ * after() cut short): active games with moderation still null, newest first.
+ * Run daily by /api/cron/moderation-retry and on demand from /api/admin.
+ * dryRun classifies without writing anything.
+ */
+export async function moderatePending(
+  opts: { limit?: number; dryRun?: boolean; hideOnly?: boolean; olderThanMinutes?: number } = {}
+) {
+  const limit = Math.min(opts.limit ?? 8, 20);
+  // Skip games published moments ago — their own after() pass may still be running.
+  const cutoff = new Date(Date.now() - (opts.olderThanMinutes ?? 15) * 60_000).toISOString();
+  const { data: games, error } = await supabase
+    .from("games")
+    .select("id, slug, title, description, emoji, creator_id, game_content(html)")
+    .eq("status", "active")
+    .is("moderation", null)
+    .lt("created_at", cutoff)
+    .order("created_at", { ascending: false })
+    .limit(limit);
+  if (error) throw new Error(error.message);
+
+  const results: Record<string, unknown>[] = [];
+  for (const g of games || []) {
+    const gc = g.game_content as { html?: string } | { html?: string }[] | null;
+    const html = (Array.isArray(gc) ? gc[0]?.html : gc?.html) || "";
+    const input: ModerateInput = {
+      title: g.title,
+      description: g.description,
+      html,
+      emoji: g.emoji,
+      creatorId: g.creator_id,
+    };
+    if (opts.dryRun) {
+      const c = await classifyGame(input, { excludeGameId: g.id });
+      results.push({
+        slug: g.slug,
+        ...(c
+          ? {
+              verdict: c.result.verdict,
+              confidence: c.result.confidence,
+              note: c.result.note,
+              override: c.override,
+              established: c.established,
+            }
+          : { failed: true }),
+      });
+    } else {
+      const action = await moderateAndApply(g.id, input, { hideOnly: opts.hideOnly });
+      results.push({ slug: g.slug, action: action ?? "failed" });
+    }
+  }
+  return results;
 }
 
 /** Removes a confirmed-scam game and bans its creator, hiding their other games. */

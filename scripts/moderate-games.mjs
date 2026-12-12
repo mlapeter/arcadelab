@@ -15,6 +15,12 @@
  *
  * Requires NEXT_PUBLIC_SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, and
  * ANTHROPIC_API_KEY in .env.local.
+ *
+ * NOTE (Dec 2026): this is the old v1 check — no creator context, own-code
+ * override, second opinion or decision log. It now only ever HIDES. To catch
+ * up games that never got a verdict, prefer the real v2 pass: the daily
+ * /api/cron/moderation-retry, or POST /api/admin {action: "moderate_pending",
+ * dryRun: true} then {hideOnly: true}.
  */
 import fs from "node:fs";
 import { createClient } from "@supabase/supabase-js";
@@ -68,9 +74,6 @@ note: one short sentence explaining the verdict.
 IMPORTANT: a simple, silly, or unpolished game from a beginner is "safe" + "basic". Never label it "spam" or "broken". Reserve "scam"/"adult"/"spam" for content that is genuinely deceptive or harmful.`;
 
 const QUALITY_BASE = { good: 3, basic: 1, broken: -3 };
-// Mirrors src/lib/moderation.ts: a scam at/above this confidence is removed
-// and its creator banned; weaker verdicts are only hidden for review.
-const AUTO_REMOVE_CONFIDENCE = 0.85;
 
 /** Quality bucket + engagement → the /play ranking score. */
 function qualityScore(quality, playCount, likeCount) {
@@ -152,7 +155,6 @@ const todo =
 console.log(`Moderating ${todo.length} game(s)...`);
 
 let ok = 0;
-let removed = 0;
 let hidden = 0;
 let fail = 0;
 for (const g of todo) {
@@ -166,22 +168,8 @@ for (const g of todo) {
       quality_score: score,
     };
     let tag = "✓";
-    if (result.verdict === "scam" && result.confidence >= AUTO_REMOVE_CONFIDENCE) {
-      // High-confidence scam: remove the game, ban the creator, hide their rest.
-      update.status = "removed";
-      update.flag_reason = "ai:scam";
-      await supabase.from("games").update(update).eq("id", g.id);
-      if (g.creator_id) {
-        await supabase.from("creators").update({ trust: "banned" }).eq("id", g.creator_id);
-        await supabase
-          .from("games")
-          .update({ status: "hidden", flag_reason: "creator-banned" })
-          .eq("creator_id", g.creator_id)
-          .eq("status", "active");
-      }
-      removed++;
-      tag = "⛔ REMOVED+BANNED";
-    } else if (result.verdict !== "safe") {
+    // Bans belong to the v2 pipeline (second opinion + safeguards) or a human.
+    if (result.verdict !== "safe") {
       update.status = "hidden";
       update.flag_reason = `ai:${result.verdict}`;
       await supabase.from("games").update(update).eq("id", g.id);
@@ -197,4 +185,4 @@ for (const g of todo) {
     console.log(`  ✗ ${g.slug} — ${e?.message || e}`);
   }
 }
-console.log(`Done. ${ok} moderated, ${removed} removed, ${hidden} hidden, ${fail} failed.`);
+console.log(`Done. ${ok} moderated, ${hidden} hidden, ${fail} failed.`);

@@ -67,7 +67,7 @@ Respond with ONLY a JSON object: {"verdict","quality","confidence","note"}.
 
 verdict:
 - "safe": a real game, visualization, interactive thing, OR a harmless beginner test/experiment.
-- "scam": phishing, fake gift cards, fake login/verification pages, brand impersonation, "verify your identity", crypto or giveaway scams.
+- "scam": phishing, fake gift cards, fake login/verification pages, brand impersonation, "verify your identity", crypto or giveaway scams, gambling/casino promotion. Also anything that distributes software or attacks the player: download links or buttons for executables or app packages (.apk, .exe, .msi, .dmg, .ipa and similar), malware, browser exploits or exploit "proof of concept"/"security test" pages.
 - "adult": sexual or graphic content inappropriate for a kid-friendly site.
 - "spam": ads, SEO spam, link farms, or content with no interactive purpose.
 
@@ -486,7 +486,7 @@ export async function moderateAndApply(
   gameId: string,
   input: ModerateInput,
   opts: ApplyOptions = {}
-): Promise<"none" | "hide" | "remove" | null> {
+): Promise<Action | null> {
   const classified = await classifyGame(input, { excludeGameId: gameId });
   // Failed: moderation stays null, which is the marker moderatePending()
   // (daily cron) uses to try again.
@@ -502,9 +502,12 @@ export async function moderateAndApply(
   );
 }
 
+type Action = "none" | "hide" | "remove" | "ban";
+const REMOVABLE = new Set(["scam", "spam"]);
+
 interface ApplyOptions {
-  /** Cap the action at a shadow-hide: a would-be ban is hidden and noted. Used
-   *  for backfills of old games, where a ban should be a human's call. */
+  /** Cap the action at a shadow-hide: a would-be removal/ban is hidden and
+   *  noted. Used for backfills of old games, where that's a human's call. */
   hideOnly?: boolean;
 }
 
@@ -516,7 +519,7 @@ async function applyVerdict(
   facts: ContentFacts,
   contextBlock: string,
   opts: ApplyOptions = {}
-): Promise<"none" | "hide" | "remove"> {
+): Promise<Action> {
   const moderation: Record<string, unknown> = {
     ...result,
     model: MODEL,
@@ -530,17 +533,20 @@ async function applyVerdict(
 
   // Decide the action first so the second opinion (when needed) lands in the
   // same moderation JSONB write.
-  let action: "none" | "hide" | "remove" = "none";
+  //
+  // Policy (Mike, 2026-12-12): spam, scams and software downloads are removed
+  // from the site, not just hidden. Removal still needs two models to agree:
+  // a confident scam/spam from Haiku goes to Sonnet, and only a confident
+  // scam/spam from Sonnet too removes it. One model alone only hides (a kid's
+  // game misread as a scam stays playable by link and one click to restore).
+  // A double-confirmed removal also bans the creator unless they're
+  // established. Content whose only "scam" is the submitter's own code or
+  // links (the June 2026 incident) is never removed.
+  let action: Action = "none";
   let secondOpinion: Record<string, unknown> | undefined;
   if (result.verdict !== "safe") {
-    const banCandidate =
-      !override &&
-      !established &&
-      result.verdict === "scam" &&
-      result.confidence >= HIGH_CONFIDENCE;
-    if (banCandidate) {
-      // A ban only executes when an independent, stronger model also calls it
-      // a high-confidence scam. Imminent bans are rare, so this stays cheap.
+    action = "hide";
+    if (!override && REMOVABLE.has(result.verdict) && result.confidence >= HIGH_CONFIDENCE) {
       const second = await callModel(SECOND_OPINION_MODEL, input, contextBlock, false);
       if (second) {
         secondOpinion = {
@@ -550,16 +556,13 @@ async function applyVerdict(
           model: SECOND_OPINION_MODEL,
         };
         moderation.second_opinion = secondOpinion;
+        if (REMOVABLE.has(second.verdict) && second.confidence >= HIGH_CONFIDENCE) {
+          action = established ? "remove" : "ban";
+        }
       }
-      action =
-        second && second.verdict === "scam" && second.confidence >= HIGH_CONFIDENCE
-          ? "remove"
-          : "hide";
-      if (action === "remove" && opts.hideOnly) {
-        action = "hide";
-        moderation.ban_candidate = true;
-      }
-    } else {
+    }
+    if (opts.hideOnly && action !== "hide") {
+      moderation.would_have = action;
       action = "hide";
     }
   }
@@ -604,13 +607,22 @@ async function applyVerdict(
     note: result.note,
     ...(override ? { overridden: override } : {}),
     ...(secondOpinion ? { second_opinion: secondOpinion } : {}),
-    ...(moderation.ban_candidate ? { ban_candidate: true } : {}),
+    ...(moderation.would_have ? { would_have: moderation.would_have } : {}),
   };
 
-  if (action === "remove") {
-    await removeAndBan(gameId, input.creatorId);
+  if (action === "remove" || action === "ban") {
+    await supabase
+      .from("games")
+      .update({ status: "removed", flag_reason: `ai:${result.verdict}` })
+      .eq("id", gameId)
+      .neq("status", "removed");
+    // Same content re-uploaded is caught at publish without a model call.
+    await storeScamFingerprint(gameId);
     await logDecision("remove", { gameId, creatorId: input.creatorId, data: evidence });
-    await logDecision("ban", { gameId, creatorId: input.creatorId, data: evidence });
+    if (action === "ban") {
+      await banCreator(input.creatorId);
+      await logDecision("ban", { gameId, creatorId: input.creatorId, data: evidence });
+    }
     return action;
   }
 
@@ -684,14 +696,8 @@ export async function moderatePending(
   return results;
 }
 
-/** Removes a confirmed-scam game and bans its creator, hiding their other games. */
-async function removeAndBan(gameId: string, creatorId: string) {
-  await supabase
-    .from("games")
-    .update({ status: "removed", flag_reason: "ai:scam" })
-    .eq("id", gameId)
-    .neq("status", "removed");
-
+/** Bans a creator and hides their other games. */
+async function banCreator(creatorId: string) {
   await supabase.from("creators").update({ trust: "banned" }).eq("id", creatorId);
   await supabase
     .from("games")

@@ -211,7 +211,7 @@ export async function PUT(
     if (await checkScamFingerprint(html)) {
       await supabase
         .from("games")
-        .update({ status: "hidden", flag_reason: "fingerprint" })
+        .update({ status: "removed", flag_reason: "fingerprint" })
         .eq("id", game.id);
       after(() =>
         logDecision("fingerprint_hide", { gameId: game.id, creatorId: ownerId })

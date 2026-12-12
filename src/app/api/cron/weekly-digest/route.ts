@@ -14,7 +14,7 @@ const KIND_LABEL: Record<string, string> = {
   remove: "games removed",
   ban: "creators banned",
   hide: "games shadow-hidden",
-  fingerprint_hide: "scam re-uploads auto-hidden (memory)",
+  fingerprint_hide: "scam re-uploads auto-removed (memory)",
   report_dismiss: "viewer reports auto-dismissed",
   merge_proposal: "merge proposals",
   merge: "accounts merged",

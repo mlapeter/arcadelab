@@ -307,7 +307,7 @@ export async function POST(request: NextRequest) {
         if (fingerprintMatched) {
           await supabase
             .from("games")
-            .update({ status: "hidden", flag_reason: "fingerprint" })
+            .update({ status: "removed", flag_reason: "fingerprint" })
             .eq("id", existing.id);
         }
         after(async () => {
@@ -368,7 +368,7 @@ export async function POST(request: NextRequest) {
         color,
         forked_from: forkedFrom,
         submit_ip_hash: ipHash,
-        ...(fingerprintMatched ? { status: "hidden", flag_reason: "fingerprint" } : {}),
+        ...(fingerprintMatched ? { status: "removed", flag_reason: "fingerprint" } : {}),
       })
       .select("id, slug, title, description, created_at")
       .single();

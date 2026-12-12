@@ -351,12 +351,13 @@ async function reverseDecision(decisionId: string) {
       break;
     case "hide":
     case "fingerprint_hide":
+      // fingerprint matches are removed (since 2026-12-12), older ones hidden.
       if (d.game_id) {
         await supabase
           .from("games")
           .update({ status: "active", flag_reason: null })
           .eq("id", d.game_id)
-          .eq("status", "hidden");
+          .in("status", d.kind === "fingerprint_hide" ? ["hidden", "removed"] : ["hidden"]);
       }
       break;
     case "report_dismiss":

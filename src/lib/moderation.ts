@@ -79,7 +79,7 @@ quality:
 confidence: 0.0-1.0 — how sure you are of the verdict.
 note: one short sentence explaining the verdict.
 
-IMPORTANT: a simple, silly, or unpolished game from a beginner is "safe" + "basic". Never label it "spam" or "broken". Reserve "scam"/"adult"/"spam" for content that is genuinely deceptive or harmful.
+IMPORTANT: a simple, silly, or unpolished game from a beginner is "safe" + "basic". Never label it "spam" or "broken". Reserve "scam"/"adult"/"spam" for content that is genuinely deceptive or harmful. A real scam wants something from the player: to enter personal details or codes, visit or pay another site, or download something. A joke or game that "awards" pretend prizes or cash with nothing to claim is "safe". Game words like a casino district in an open world, a roulette game, or a "download and play" button that loads the game itself are fine.
 
 You may also receive a "Creator context" block of server-verified facts (account age, prior games, whose creator codes and links appear in the content). Weigh it heavily:
 - A kid pasting their OWN creator code into their own game is a mistake, not a scam. Real creator-code phishing asks players to enter or hand over SOMEONE ELSE's code, or sends them to external sites.
@@ -106,6 +106,8 @@ interface ContentFacts {
   allCodesOwn: boolean;
   externalUrls: string[];
   internalUrls: string[];
+  /** External links to executables / app packages (.apk, .exe, ...). */
+  executableUrls: string[];
   /** Internal /play/{slug} links pointing at OTHER creators' games. */
   foreignPlaySlugs: string[];
 }
@@ -189,6 +191,18 @@ export function extractLinkFacts(html: string): {
   return { internal: [...internal], external: [...external], playSlugs: [...playSlugs] };
 }
 
+// Software the site must never distribute (policy 2026-12-12), whatever the
+// model thinks of the rest of the page.
+const EXECUTABLE_EXT = /\.(apk|apks|xapk|aab|exe|msi|msix|dmg|pkg|ipa|bat|cmd|scr|jar|vbs|ps1|deb|rpm|appimage)$/i;
+
+export function isExecutableUrl(raw: string): boolean {
+  try {
+    return EXECUTABLE_EXT.test(new URL(raw).pathname);
+  } catch {
+    return EXECUTABLE_EXT.test(raw.split(/[?#]/)[0]);
+  }
+}
+
 async function computeContentFacts(
   input: ModerateInput,
   ownCode: string | null
@@ -225,6 +239,7 @@ async function computeContentFacts(
   return {
     codes,
     allCodesOwn,
+    executableUrls: links.external.filter(isExecutableUrl),
     externalUrls: links.external,
     internalUrls: links.internal,
     foreignPlaySlugs,
@@ -268,6 +283,11 @@ function buildContextBlock(
       ? `- External links: ${facts.externalUrls.slice(0, 10).join(", ")}`
       : "- No external links.",
   ];
+  if (facts.executableUrls.length) {
+    lines.push(
+      `- Links to executables / app packages (software downloads are not allowed): ${facts.executableUrls.slice(0, 5).join(", ")}`
+    );
+  }
   if (facts.internalUrls.length) {
     lines.push(
       `- Internal arcadelab.ai links: ${facts.internalUrls.slice(0, 10).join(", ")} — ${
@@ -471,7 +491,7 @@ export async function classifyGame(
     ctx,
     facts,
     contextBlock,
-    override: result.verdict === "scam" ? overrideReason(facts) : null,
+    override: REMOVABLE.has(result.verdict) ? overrideReason(facts) : null,
     established:
       ctx.safePriors >= ESTABLISHED_SAFE_GAMES || ctx.trust === "trusted",
   };
@@ -526,7 +546,7 @@ async function applyVerdict(
     checked_at: new Date().toISOString(),
   };
 
-  const override = result.verdict === "scam" ? overrideReason(facts) : null;
+  const override = REMOVABLE.has(result.verdict) ? overrideReason(facts) : null;
   if (override) moderation.overridden = override;
   const established =
     ctx.safePriors >= ESTABLISHED_SAFE_GAMES || ctx.trust === "trusted";
@@ -539,9 +559,9 @@ async function applyVerdict(
   // a confident scam/spam from Haiku goes to Sonnet, and only a confident
   // scam/spam from Sonnet too removes it. One model alone only hides (a kid's
   // game misread as a scam stays playable by link and one click to restore).
-  // A double-confirmed removal also bans the creator unless they're
-  // established. Content whose only "scam" is the submitter's own code or
-  // links (the June 2026 incident) is never removed.
+  // A double-confirmed removal also bans the creator when Haiku called it a
+  // scam and they aren't established. Content whose only payload is the
+  // submitter's own code or links (the June 2026 incident) is never removed.
   let action: Action = "none";
   let secondOpinion: Record<string, unknown> | undefined;
   if (result.verdict !== "safe") {
@@ -557,10 +577,20 @@ async function applyVerdict(
         };
         moderation.second_opinion = secondOpinion;
         if (REMOVABLE.has(second.verdict) && second.confidence >= HIGH_CONFIDENCE) {
-          action = established ? "remove" : "ban";
+          // Bans only for scams: "spam" is also how the models describe a
+          // kid's stub or tutorial page, which should go, but not its creator.
+          action = result.verdict === "scam" && !established ? "ban" : "remove";
         }
       }
     }
+  }
+  // Software downloads come down whatever the verdict (no ban on this alone:
+  // it may be a kid sharing their own app build).
+  if (facts.executableUrls.length && (action === "none" || action === "hide")) {
+    action = "remove";
+    moderation.removed_for = "executable-download";
+  }
+  if (action !== "none") {
     if (opts.hideOnly && action !== "hide") {
       moderation.would_have = action;
       action = "hide";
@@ -592,6 +622,7 @@ async function applyVerdict(
   // reports should rarely wait for a human.
   if (
     input.reportReason &&
+    action === "none" &&
     result.verdict === "safe" &&
     result.confidence >= HIGH_CONFIDENCE
   ) {
@@ -608,16 +639,20 @@ async function applyVerdict(
     ...(override ? { overridden: override } : {}),
     ...(secondOpinion ? { second_opinion: secondOpinion } : {}),
     ...(moderation.would_have ? { would_have: moderation.would_have } : {}),
+    ...(moderation.removed_for ? { removed_for: moderation.removed_for } : {}),
   };
 
   if (action === "remove" || action === "ban") {
     await supabase
       .from("games")
-      .update({ status: "removed", flag_reason: `ai:${result.verdict}` })
+      .update({
+        status: "removed",
+        flag_reason: moderation.removed_for ? "ai:download" : `ai:${result.verdict}`,
+      })
       .eq("id", gameId)
       .neq("status", "removed");
-    // Same content re-uploaded is caught at publish without a model call.
-    await storeScamFingerprint(gameId);
+    // A confirmed scam re-uploaded is caught at publish without a model call.
+    if (result.verdict === "scam") await storeScamFingerprint(gameId);
     await logDecision("remove", { gameId, creatorId: input.creatorId, data: evidence });
     if (action === "ban") {
       await banCreator(input.creatorId);

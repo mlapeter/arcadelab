@@ -2,11 +2,40 @@ import { NextRequest, NextResponse } from "next/server";
 import { supabase } from "@/lib/supabase";
 import { buildLibraryScriptTags } from "@/lib/libraries";
 
+// User HTML must only ever run on the separate game origin. Served from the
+// main host (arcadelab.ai/api/render/...), a game's script would share the
+// main site's origin and could read the creator identity cookie and
+// localStorage. Requests on any other host are redirected to the game origin.
+const GAME_RENDER_ORIGIN =
+  process.env.NEXT_PUBLIC_GAME_RENDER_ORIGIN || "https://play.arcadelab.ai";
+const RENDER_HOSTS = new Set([
+  "play.arcadelab.ai",
+  "play.kidhubb.com",
+  new URL(GAME_RENDER_ORIGIN).host,
+]);
+
+function isRenderHost(request: NextRequest): boolean {
+  const host = (request.headers.get("host") || "").toLowerCase();
+  if (RENDER_HOSTS.has(host)) return true;
+  // Local development serves everything from one host.
+  return (
+    process.env.NODE_ENV === "development" &&
+    /^(localhost|127\.0\.0\.1)(:\d+)?$/.test(host)
+  );
+}
+
 export async function GET(
-  _request: NextRequest,
+  request: NextRequest,
   { params }: { params: Promise<{ slug: string }> }
 ) {
   const { slug } = await params;
+
+  if (!isRenderHost(request)) {
+    return NextResponse.redirect(
+      `${GAME_RENDER_ORIGIN}/render/${encodeURIComponent(slug)}`,
+      308
+    );
+  }
 
   // Fetch game and content
   const { data: game } = await supabase

@@ -639,6 +639,18 @@ export default function PublishForm({ updateSlug, remixOfSlug }: { updateSlug?: 
           )}
         </div>
 
+        {!rawCode && !focused && (
+          <p className="text-center text-[10px] text-parchment/50">
+            No game yet?{" "}
+            <a
+              href="/learn/make-an-html-game-in-30-minutes-with-ai"
+              className="underline hover:text-accent-gold"
+            >
+              Make one with an AI in 30 minutes →
+            </a>
+          </p>
+        )}
+
         {creatingAccount && (
           <div className="text-center py-4">
             <span className="text-2xl pixel-blink">⏳</span>

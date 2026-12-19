@@ -295,6 +295,33 @@ export default async function PlayPage({ params }: Props) {
         </section>
       )}
 
+      {/* Make your own — showcase pages are the search winners (gear train,
+          magnet playground), and their visitors had no next step toward
+          making something. Page chrome only; never inside game rows. */}
+      {override && (
+        <section className="mt-6 rpg-panel p-5">
+          <h2 className="text-[11px] text-wood-dark mb-2">Make your own</h2>
+          <p className="text-[10px] text-wood-mid leading-relaxed normal-case mb-3">
+            Anyone can build something like this with an AI helper, then share it here with one link. No account needed.
+          </p>
+          <div className="flex items-center gap-3 flex-wrap">
+            <Link
+              href={
+                override.learningResourceType === "Simulation"
+                  ? "/learn/build-physics-simulation-with-claude"
+                  : "/learn/make-an-html-game-in-30-minutes-with-ai"
+              }
+              className="text-[10px] text-accent-purple hover:text-accent-gold transition-colors normal-case"
+            >
+              How to make one with an AI →
+            </Link>
+            <Link href="/publish" className="rpg-btn rpg-btn-purple inline-block px-4 py-2 text-[10px]">
+              Publish yours →
+            </Link>
+          </div>
+        </section>
+      )}
+
       {/* Curated FAQ (only present for showcase games) */}
       {override?.faqs && override.faqs.length > 0 && (
         <section className="mt-8 rpg-panel p-5">
